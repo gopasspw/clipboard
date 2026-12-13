@@ -59,6 +59,23 @@ func TestMultiCopyAndPaste(t *testing.T) {
 	}
 }
 
+func TestWritePassword(t *testing.T) {
+	for _, expected := range []string{"s3cr3t-pass", "s3cr3t-with-newline\n", "日本語 💩\n"} {
+		if err := WritePassword(t.Context(), []byte(expected)); err != nil {
+			t.Fatalf("WritePassword(%q) failed: %v", expected, err)
+		}
+
+		actual, err := ReadAll(t.Context())
+		if err != nil {
+			t.Fatalf("ReadAll failed: %v", err)
+		}
+
+		if string(actual) != expected {
+			t.Errorf("want %q, got %q", expected, string(actual))
+		}
+	}
+}
+
 func BenchmarkReadAll(b *testing.B) {
 	for b.Loop() {
 		ReadAll(b.Context()) //nolint:errcheck

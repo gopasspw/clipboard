@@ -8,51 +8,96 @@
 package clipboard
 
 import (
+	"encoding/base64"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
-// TestCopyViaOsascriptSystemBase64 replays the generated decoder with an
-// incompatible base64 executable on PATH, without accessing the clipboard.
-func TestCopyViaOsascriptSystemBase64(t *testing.T) {
+// TestCopyViaOsascriptNoShellAndBase64 verifies that copyViaOsascript decodes
+// the base64 payload natively in AppleScriptObjC without invoking "do shell
+// script" or /bin/sh, never passes the secret in argv, and preserves trailing
+// newlines verbatim.
+func TestCopyViaOsascriptNoShellAndBase64(t *testing.T) {
 	dir := t.TempDir()
 	scriptFile := filepath.Join(dir, "captured.applescript")
+	argsFile := filepath.Join(dir, "captured.args")
 	stub := filepath.Join(dir, "osascript")
-	if err := os.WriteFile(stub, []byte("#!/bin/sh\n/bin/cat > \"$CLIPBOARD_TEST_SCRIPT\"\nprintf 'true\\n'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "base64"), []byte("#!/bin/sh\nprintf 'incompatible base64 usage\\n'\n"), 0o700); err != nil {
+	stubBody := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CLIPBOARD_TEST_ARGS\"\n/bin/cat > \"$CLIPBOARD_TEST_SCRIPT\"\nprintf 'true\\n'\n"
+	if err := os.WriteFile(stub, []byte(stubBody), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CLIPBOARD_TEST_SCRIPT", scriptFile)
-	t.Setenv("PATH", dir)
+	t.Setenv("CLIPBOARD_TEST_ARGS", argsFile)
+
 	orig := osascriptPath
 	osascriptPath = stub
 	t.Cleanup(func() { osascriptPath = orig })
-	decoder := regexp.MustCompile(`(?m)^set pw to do shell script "(.+)"$`)
 
-	for _, want := range []string{"s3cr3t-pass", `p@$$w0rd "quoted" & <tags>`, "日本語 éèê 💩☃"} {
+	b64Pattern := regexp.MustCompile(`(?m)^set rawData to current application's NSData's alloc\(\)'s initWithBase64EncodedString:"([A-Za-z0-9+/=]*)" options:0$`)
+
+	cases := []string{
+		"s3cr3t-pass",
+		"trailing-newline\n",
+		"multi\nline\n\n",
+		"trailing-crlf\r\n",
+		`p@$$w0rd "quoted" & <tags>`,
+		"日本語 éèê 💩☃",
+		"",
+	}
+
+	for _, want := range cases {
 		if err := copyViaOsascript(t.Context(), want); err != nil {
-			t.Fatal(err)
+			t.Fatalf("copyViaOsascript(%q) returned error: %v", want, err)
 		}
-		script, err := os.ReadFile(scriptFile)
+
+		argsBytes, err := os.ReadFile(argsFile)
 		if err != nil {
 			t.Fatal(err)
 		}
-		match := decoder.FindSubmatch(script)
+		if gotArgs := strings.TrimSpace(string(argsBytes)); gotArgs != "-" {
+			t.Errorf("osascript argv = %q, want %q", gotArgs, "-")
+		}
+
+		scriptBytes, err := os.ReadFile(scriptFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := string(scriptBytes)
+
+		for _, forbidden := range []string{"do shell script", "/bin/sh", "base64 -D", "use scripting additions"} {
+			if strings.Contains(script, forbidden) {
+				t.Errorf("generated AppleScript must not contain %q:\n%s", forbidden, script)
+			}
+		}
+
+		for _, required := range []string{
+			`use framework "Foundation"`,
+			`use framework "AppKit"`,
+			`if rawData is missing value then error`,
+			`set pw to current application's NSString's alloc()'s initWithData:rawData encoding:(current application's NSUTF8StringEncoding)`,
+			`if pw is missing value then error`,
+			`pb's clearContents()`,
+			`pb's setString:"" forType:"org.nspasteboard.ConcealedType"`,
+			`pb's setString:pw forType:type`,
+		} {
+			if !strings.Contains(script, required) {
+				t.Errorf("generated AppleScript missing %q:\n%s", required, script)
+			}
+		}
+
+		match := b64Pattern.FindStringSubmatch(script)
 		if len(match) != 2 {
-			t.Fatalf("decoder command not found in generated AppleScript")
+			t.Fatalf("NSData base64 decoder line not found in generated AppleScript:\n%s", script)
 		}
-		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", string(match[1]))
-		got, err := cmd.Output()
+		got, err := base64.StdEncoding.DecodeString(match[1])
 		if err != nil {
-			t.Fatalf("decoder command failed: %v", err)
+			t.Fatalf("invalid base64 in generated AppleScript: %v", err)
 		}
 		if string(got) != want {
-			t.Errorf("decoded password = %q, want %q", got, want)
+			t.Errorf("decoded password = %q, want %q", string(got), want)
 		}
 	}
 }
@@ -101,6 +146,29 @@ func TestCopyViaOsascriptSpecialChars(t *testing.T) {
 	}
 	if string(got) != want {
 		t.Errorf("clipboard = %q, want %q", got, want)
+	}
+}
+
+// TestCopyViaOsascriptTrailingNewline verifies that passwords with trailing
+// newlines survive the AppleScriptObjC round-trip without newline stripping.
+func TestCopyViaOsascriptTrailingNewline(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping osascript integration test in short mode")
+	}
+
+	ctx := t.Context()
+	for _, want := range []string{"s3cr3t-pass\n", "line1\nline2\n\n", "trailing-crlf\r\n"} {
+		if err := copyViaOsascript(ctx, want); err != nil {
+			t.Fatalf("copyViaOsascript(%q) returned error: %v", want, err)
+		}
+
+		got, err := readAll(ctx)
+		if err != nil {
+			t.Fatalf("readAll failed: %v", err)
+		}
+		if string(got) != want {
+			t.Errorf("clipboard = %q, want %q", string(got), want)
+		}
 	}
 }
 

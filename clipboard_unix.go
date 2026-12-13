@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 )
 
 const (
@@ -41,8 +42,9 @@ var (
 	powershellExePasteArgs = []string{powershellExe, "Get-Clipboard"}
 	clipExeCopyArgs        = []string{clipExe}
 
-	wlpasteArgs = []string{wlpaste, "--no-newline"}
-	wlcopyArgs  = []string{wlcopy}
+	wlpasteArgs      = []string{wlpaste, "--no-newline"}
+	wlcopyArgs       = []string{wlcopy}
+	wlcopySecretArgs = []string{wlcopy, "--sensitive"}
 
 	termuxPasteArgs = []string{termuxClipboardGet}
 	termuxCopyArgs  = []string{termuxClipboardSet}
@@ -71,6 +73,22 @@ func hasBinary(name string) bool {
 	return err == nil
 }
 
+// wlCopySupportsSensitive reports whether the installed wl-copy binary
+// supports the --sensitive flag (introduced in wl-clipboard 2.3.0), which
+// advertises x-kde-passwordManagerHint alongside standard text/plain MIME
+// types so clipboard managers skip history without breaking plain-text paste.
+func wlCopySupportsSensitive() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, wlcopy, "--help").CombinedOutput()
+	if err != nil {
+		return false
+	}
+
+	return bytes.Contains(out, []byte("--sensitive"))
+}
+
 func newWrapper() *wrapper {
 	w := &wrapper{}
 
@@ -79,7 +97,9 @@ func newWrapper() *wrapper {
 		// Wayland
 		w.pasteCmdArgs = wlpasteArgs
 		w.copyCmdArgs = wlcopyArgs
-		w.copySecretArgs = append(wlcopyArgs, "--type", "x-kde-passwordManagerHint/secret")
+		if wlCopySupportsSensitive() {
+			w.copySecretArgs = wlcopySecretArgs
+		}
 		w.supported = true
 	case hasBinary(xclip):
 		// X11 (or Wayland) with xclip
@@ -121,8 +141,7 @@ func getWrapper() *wrapper {
 func init() {
 }
 
-func readAll(ctx context.Context) ([]byte, error) {
-	w := getWrapper()
+func (w *wrapper) readAll(ctx context.Context) ([]byte, error) {
 	if w.unsupported() || ForceUnsupported {
 		return nil, errMissingCommands
 	}
@@ -144,16 +163,16 @@ func readAll(ctx context.Context) ([]byte, error) {
 	return result, nil
 }
 
-func writeAll(ctx context.Context, text []byte, secret bool) error {
-	w := getWrapper()
+func (w *wrapper) writeAll(ctx context.Context, text []byte, secret bool) error {
 	if w.unsupported() || ForceUnsupported {
 		return errMissingCommands
 	}
 
-	copyCmd := exec.CommandContext(ctx, w.copyCmdArgs[0], w.copyCmdArgs[1:]...)
+	copyArgs := w.copyCmdArgs
 	if secret && len(w.copySecretArgs) > 0 {
-		copyCmd = exec.CommandContext(ctx, w.copySecretArgs[0], w.copySecretArgs[1:]...)
+		copyArgs = w.copySecretArgs
 	}
+	copyCmd := exec.CommandContext(ctx, copyArgs[0], copyArgs[1:]...)
 
 	// Note: Can not capture stderr from the copyCmd or it will hang.
 
@@ -175,6 +194,14 @@ func writeAll(ctx context.Context, text []byte, secret bool) error {
 	}
 
 	return nil
+}
+
+func readAll(ctx context.Context) ([]byte, error) {
+	return getWrapper().readAll(ctx)
+}
+
+func writeAll(ctx context.Context, text []byte, secret bool) error {
+	return getWrapper().writeAll(ctx, text, secret)
 }
 
 func unsupported() bool {

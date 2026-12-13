@@ -20,6 +20,7 @@ import (
 const (
 	cfUnicodetext = 13
 	gmemMoveable  = 0x0002
+	gmemZeroinit  = 0x0040
 )
 
 var (
@@ -30,6 +31,7 @@ var (
 	emptyClipboard             = user32.NewProc("EmptyClipboard")
 	getClipboardData           = user32.NewProc("GetClipboardData")
 	setClipboardData           = user32.NewProc("SetClipboardData")
+	registerClipboardFormat    = user32.NewProc("RegisterClipboardFormatW")
 
 	kernel32     = windows.NewLazySystemDLL("kernel32")
 	globalAlloc  = kernel32.NewProc("GlobalAlloc")
@@ -37,6 +39,14 @@ var (
 	globalLock   = kernel32.NewProc("GlobalLock")
 	globalUnlock = kernel32.NewProc("GlobalUnlock")
 	lstrcpy      = kernel32.NewProc("lstrcpyW")
+
+	// secretClipboardFormats instruct Windows Clipboard History, Cloud
+	// Clipboard, and clipboard monitors to skip storing secret clipboard items.
+	secretClipboardFormats = []string{
+		"ExcludeClipboardContentFromMonitorProcessing",
+		"CanIncludeInClipboardHistory",
+		"CanUploadToCloudClipboard",
+	}
 )
 
 // waitOpenClipboard opens the clipboard, waiting for up to a second to do so.
@@ -95,7 +105,48 @@ func readAll(_ context.Context) ([]byte, error) {
 	return []byte(text), nil
 }
 
-func writeAll(_ context.Context, text []byte, _ bool) error {
+func setClipboardZeroDword(formatID uintptr) error {
+	// Allocate a 4-byte moveable, zero-initialized block representing DWORD(0).
+	h, _, err := globalAlloc.Call(gmemMoveable|gmemZeroinit, 4)
+	if h == 0 {
+		return err
+	}
+	defer func() {
+		if h != 0 {
+			_, _, _ = globalFree.Call(h)
+		}
+	}()
+
+	r, _, err := setClipboardData.Call(formatID, h)
+	if r == 0 {
+		return err
+	}
+	h = 0 // suppress deferred cleanup; ownership transferred to clipboard
+
+	return nil
+}
+
+func setSecretClipboardFormats() error {
+	for _, name := range secretClipboardFormats {
+		namePtr, err := syscall.UTF16PtrFromString(name)
+		if err != nil {
+			return err
+		}
+
+		formatID, _, err := registerClipboardFormat.Call(uintptr(unsafe.Pointer(namePtr)))
+		if formatID == 0 {
+			return err
+		}
+
+		if err := setClipboardZeroDword(formatID); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func writeAll(_ context.Context, text []byte, secret bool) error {
 	// LockOSThread ensure that the whole method will keep executing on the same thread from begin to end (it actually locks the goroutine thread attribution).
 	// Otherwise if the goroutine switch thread during execution (which is a common practice), the OpenClipboard and CloseClipboard will happen on two different threads, and it will result in a clipboard deadlock.
 	runtime.LockOSThread()
@@ -110,6 +161,14 @@ func writeAll(_ context.Context, text []byte, _ bool) error {
 	if r == 0 {
 		_, _, _ = closeClipboard.Call()
 		return err
+	}
+
+	if secret {
+		if err := setSecretClipboardFormats(); err != nil {
+			_, _, _ = closeClipboard.Call()
+
+			return err
+		}
 	}
 
 	data, err := syscall.UTF16FromString(string(text))

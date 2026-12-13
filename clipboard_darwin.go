@@ -60,27 +60,33 @@ func writeAll(ctx context.Context, text []byte, secret bool) error {
 	return copyCmd.Wait()
 }
 
-func copyViaOsascript(ctx context.Context, password string) error {
+func buildOsascript(password string) string {
 	// Base64-encode the password so it can be safely embedded in the AppleScript
 	// source without any special escaping — the base64 alphabet [A-Za-z0-9+/=]
 	// contains no characters that are special inside AppleScript string literals.
 	b64 := base64.StdEncoding.EncodeToString([]byte(password))
 
-	// The entire script is piped to "osascript -" via stdin, which avoids the
-	// fd#3 inheritance issue introduced in macOS 15 (Sequoia) where subprocesses
-	// spawned by "do shell script" no longer reliably inherit extra file
-	// descriptors from the osascript process.
-	// Use the system base64 for macOS's -D flag; a version installed earlier
-	// on PATH may print usage instead of decoding the password.
-	script := fmt.Sprintf(`use framework "Foundation"
-use scripting additions
-set pw to do shell script "printf '%%s' '%s' | /usr/bin/base64 -D"
+	// Decode base64 natively in AppleScriptObjC via Foundation's NSData/NSString
+	// instead of spawning "do shell script", which would expose the base64-encoded
+	// secret in /bin/sh process argv and strip trailing newlines.
+	return fmt.Sprintf(`use framework "Foundation"
+use framework "AppKit"
+set rawData to current application's NSData's alloc()'s initWithBase64EncodedString:"%s" options:0
+if rawData is missing value then error "failed to decode base64"
+set pw to current application's NSString's alloc()'s initWithData:rawData encoding:(current application's NSUTF8StringEncoding)
+if pw is missing value then error "failed to decode utf-8"
 set type to current application's NSPasteboardTypeString
 set pb to current application's NSPasteboard's generalPasteboard()
 pb's clearContents()
 pb's setString:"" forType:"org.nspasteboard.ConcealedType"
 pb's setString:pw forType:type
 `, b64)
+}
+
+func copyViaOsascript(ctx context.Context, password string) error {
+	// The entire script is piped to "osascript -" via stdin so the secret never
+	// appears in command-line arguments and avoids the macOS 15+ fd inheritance issue.
+	script := buildOsascript(password)
 
 	cmd := exec.CommandContext(ctx, osascriptPath, "-")
 	cmd.Stdin = strings.NewReader(script)
